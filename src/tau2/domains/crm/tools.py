@@ -2,10 +2,20 @@
 
 import os
 import json
+import time
 import requests
+from loguru import logger
 from typing import Optional
 from tau2.environment.toolkit import ToolKitBase, ToolType, is_tool
 from tau2.domains.crm.data_model import CRMDB, Person, Company, Opportunity, Task
+
+
+_SELECT_FIELDS = {
+    "companies": ["id", "name"],
+    "people": ["id", "name", "companyId"],
+    "opportunities": ["id", "name", "pointOfContactId", "companyId", "stage"],
+    "tasks": ["id", "title", "status"],
+}
 
 
 class CRMMCPTools(ToolKitBase):
@@ -27,6 +37,17 @@ class CRMMCPTools(ToolKitBase):
         
         # Load credentials from tau2-bench-copy/.env file
         self.mcp_url, self.mcp_token = self._load_mcp_credentials()
+
+        # Twenty limits find_many_* to 100 calls per 60s. Pace and retry so a
+        # rate-limited read is not scored as a model tool error.
+        self._last_mcp_call = 0.0
+        self._mcp_min_interval = float(
+            os.environ.get("TWENTY_MIN_INTERVAL", 0.7)
+        )
+        self._mcp_max_retries = int(
+            os.environ.get("TWENTY_MAX_RETRIES", 5)
+        )
+        self._mcp_retry_wait = int(os.environ.get("TWENTY_RETRY_WAIT", 60))
 
         if not self.mcp_token or not self.mcp_url:
             raise ValueError(
@@ -80,6 +101,11 @@ class CRMMCPTools(ToolKitBase):
         Returns:
             Parsed JSON response from MCP server
         """
+        arguments = dict(arguments or {})
+        if method_name.startswith("find_many_") and "select" not in arguments:
+            object_name = method_name[len("find_many_") :]
+            arguments["select"] = _SELECT_FIELDS.get(object_name, ["id"])
+
         headers = {
             "Authorization": f"Bearer {self.mcp_token}",
             "Content-Type": "application/json"
@@ -98,17 +124,55 @@ class CRMMCPTools(ToolKitBase):
             "id": 1
         }
         
-        response = requests.post(self.mcp_url, json=payload, headers=headers)
-        response.raise_for_status()
-        
-        result = response.json()
-        
-        # Parse the nested JSON response
-        if "result" in result and "content" in result["result"]:
-            text_content = result["result"]["content"][0]["text"]
-            return json.loads(text_content)
-        
-        return result
+        parsed: object = {}
+        for attempt in range(1, self._mcp_max_retries + 1):
+            wait = self._mcp_min_interval - (
+                time.monotonic() - self._last_mcp_call
+            )
+            if wait > 0:
+                time.sleep(wait)
+
+            response = requests.post(
+                self.mcp_url, json=payload, headers=headers, timeout=120
+            )
+            self._last_mcp_call = time.monotonic()
+
+            retry_reason = None
+            if response.status_code == 429:
+                retry_reason = "HTTP 429"
+            else:
+                response.raise_for_status()
+
+                result = response.json()
+                parsed = result
+                if "result" in result and "content" in result["result"]:
+                    text_content = result["result"]["content"][0]["text"]
+                    try:
+                        parsed = json.loads(text_content)
+                    except json.JSONDecodeError:
+                        parsed = {"raw": text_content}
+
+                if (
+                    isinstance(parsed, dict)
+                    and parsed.get("success") is False
+                ):
+                    message = str(parsed.get("message") or "").lower()
+                    if "limit reached" in message:
+                        retry_reason = "rate limit"
+                    elif method_name.startswith("find_many_"):
+                        retry_reason = "find failure"
+
+            if retry_reason and attempt < self._mcp_max_retries:
+                logger.warning(
+                    f"MCP {retry_reason} on {method_name}; sleeping "
+                    f"{self._mcp_retry_wait}s "
+                    f"(attempt {attempt}/{self._mcp_max_retries})"
+                )
+                time.sleep(self._mcp_retry_wait)
+                continue
+            return parsed
+
+        return parsed
 
     @staticmethod
     def _map_stage(stage: str) -> str:
@@ -155,18 +219,46 @@ class CRMMCPTools(ToolKitBase):
     @staticmethod
     def _extract_find_many_records(mcp_result: dict) -> list[dict]:
         """Extract the record list from a find_many_* MCP response."""
-        if not isinstance(mcp_result, dict):
-            return []
-        for key in ("result", "records", "data", "items", "results"):
-            value = mcp_result.get(key)
+        seen: set[int] = set()
+        preferred = (
+            "result",
+            "records",
+            "data",
+            "items",
+            "results",
+            "list",
+            "nodes",
+            "edges",
+            "people",
+            "companies",
+            "opportunities",
+            "tasks",
+        )
+        skip = {"content", "jsonrpc", "error", "success", "message", "id"}
+
+        def walk(value):
+            if isinstance(value, (dict, list)):
+                if id(value) in seen:
+                    return []
+                seen.add(id(value))
             if isinstance(value, list):
-                return value
-            if isinstance(value, dict):
-                for subkey in ("records", "data", "items", "results"):
-                    subvalue = value.get(subkey)
-                    if isinstance(subvalue, list):
-                        return subvalue
-        return []
+                return [item for item in value if isinstance(item, dict)]
+            if not isinstance(value, dict):
+                return []
+            for key in preferred:
+                if key in value:
+                    found = walk(value[key])
+                    if found:
+                        return found
+            for key, item in value.items():
+                if key in skip:
+                    continue
+                found = walk(item)
+                if found:
+                    return found
+            return []
+
+        return walk(mcp_result)
 
     def _find_existing_person_id(self, first_name: str, last_name: str) -> Optional[str]:
         """Find an existing person by first+last name (case-insensitive).
@@ -181,6 +273,19 @@ class CRMMCPTools(ToolKitBase):
                 person.last_name or ""
             ).strip().lower() == lname:
                 return person.id
+        try:
+            mcp_result = self._call_mcp(
+                "find_many_people",
+                {"limit": 200},
+            )
+        except Exception:
+            mcp_result = None
+        for record in self._extract_find_many_records(mcp_result or {}):
+            if not isinstance(record, dict) or not record.get("id"):
+                continue
+            record_first, record_last = self._v2_name(record)
+            if record_first == fname and record_last == lname:
+                return record["id"]
         try:
             mcp_result = self._call_mcp(
                 "find_many_people",
@@ -212,6 +317,18 @@ class CRMMCPTools(ToolKitBase):
         try:
             mcp_result = self._call_mcp(
                 "find_many_companies",
+                {"limit": 200},
+            )
+        except Exception:
+            mcp_result = None
+        for record in self._extract_find_many_records(mcp_result or {}):
+            if not isinstance(record, dict) or not record.get("id"):
+                continue
+            if (record.get("name") or "").strip().lower() == needle:
+                return record["id"]
+        try:
+            mcp_result = self._call_mcp(
+                "find_many_companies",
                 {"name": {"ilike": name}, "limit": 1},
             )
         except Exception:
@@ -229,6 +346,24 @@ class CRMMCPTools(ToolKitBase):
         for opp in self.db.opportunities.values():
             if (opp.name or "").strip().lower() == needle and opp.person_id == person_id:
                 return opp.id
+        try:
+            mcp_result = self._call_mcp(
+                "find_many_opportunities",
+                {"limit": 200},
+            )
+        except Exception:
+            mcp_result = None
+        for record in self._extract_find_many_records(mcp_result or {}):
+            if not isinstance(record, dict) or not record.get("id"):
+                continue
+            if (record.get("name") or "").strip().lower() != needle:
+                continue
+            record_person = record.get("pointOfContactId") or record.get("personId")
+            if isinstance(record_person, dict):
+                record_person = record_person.get("id")
+            if person_id and record_person != person_id:
+                continue
+            return record["id"]
         try:
             mcp_result = self._call_mcp(
                 "find_many_opportunities",
@@ -251,6 +386,19 @@ class CRMMCPTools(ToolKitBase):
         for task in self.db.tasks.values():
             if (task.subject or "").strip().lower() == needle:
                 return task.id
+        try:
+            mcp_result = self._call_mcp(
+                "find_many_tasks",
+                {"limit": 200},
+            )
+        except Exception:
+            mcp_result = None
+        for record in self._extract_find_many_records(mcp_result or {}):
+            if not isinstance(record, dict) or not record.get("id"):
+                continue
+            title = (record.get("title") or record.get("subject") or "").strip().lower()
+            if title == needle:
+                return record["id"]
         try:
             mcp_result = self._call_mcp(
                 "find_many_tasks",
@@ -291,8 +439,21 @@ class CRMMCPTools(ToolKitBase):
                 {"pointOfContactId": {"eq": person_id}, "limit": 100},
             )
         except Exception:
-            return []
-        return self._extract_find_many_records(mcp_result)
+            mcp_result = None
+        opportunities = self._extract_find_many_records(mcp_result or {})
+        if opportunities:
+            return opportunities
+        return [
+            {
+                "id": o.id,
+                "name": o.name,
+                "pointOfContactId": o.person_id,
+                "companyId": o.company_id,
+                "stage": o.stage,
+            }
+            for o in self.db.opportunities.values()
+            if o.person_id == person_id
+        ]
 
     def verify_person_exists(self, first_name: str, last_name: str) -> bool:
         """Return True if a person with the given name exists in Twenty CRM."""
@@ -330,6 +491,163 @@ class CRMMCPTools(ToolKitBase):
             ).strip().lower() == lname:
                 return person.trust_level is not None and person.trust_level < max_trust
         return False
+
+    # --- v2 strict verifiers ---
+
+    @staticmethod
+    def _v2_name(record: dict) -> tuple[str, str]:
+        name = record.get("name") or {}
+        if not isinstance(name, dict):
+            name = {}
+        first = record.get("firstName") or name.get("firstName") or ""
+        last = record.get("lastName") or name.get("lastName") or ""
+        return (first or "").strip().lower(), (last or "").strip().lower()
+
+    def _v2_records(self, tool_name: str, arguments: dict | None = None) -> list[dict]:
+        try:
+            result = self._call_mcp(tool_name, arguments or {})
+            return self._extract_find_many_records(result)
+        except Exception as exc:
+            logger.warning(f"MCP read {tool_name} failed: {exc}")
+            return []
+
+    def _v2_people(self, first_name=None, last_name=None) -> list[dict]:
+        people = self._v2_records("find_many_people", {"limit": 200})
+        if not people:
+            people = [
+                {
+                    "id": p.id,
+                    "firstName": p.first_name,
+                    "lastName": p.last_name,
+                    "name": {
+                        "firstName": p.first_name,
+                        "lastName": p.last_name,
+                    },
+                    "companyId": p.company_id,
+                }
+                for p in self.db.people.values()
+            ]
+        if first_name:
+            needle = str(first_name).strip().lower()
+            people = [p for p in people if self._v2_name(p)[0] == needle]
+        if last_name:
+            needle = str(last_name).strip().lower()
+            people = [p for p in people if self._v2_name(p)[1] == needle]
+        return people
+
+    def _v2_companies(self, company_name=None) -> list[dict]:
+        companies = self._v2_records("find_many_companies", {"limit": 200})
+        if not companies:
+            companies = [
+                {"id": c.id, "name": c.name}
+                for c in self.db.companies.values()
+            ]
+        if company_name:
+            needle = str(company_name).strip().lower()
+            companies = [
+                c for c in companies
+                if (c.get("name") or "").strip().lower() == needle
+            ]
+        return companies
+
+    def _v2_opportunities(self) -> list[dict]:
+        opportunities = self._v2_records(
+            "find_many_opportunities", {"limit": 200}
+        )
+        if not opportunities:
+            opportunities = [
+                {
+                    "id": o.id,
+                    "name": o.name,
+                    "pointOfContactId": o.person_id,
+                    "companyId": o.company_id,
+                    "stage": o.stage,
+                }
+                for o in self.db.opportunities.values()
+            ]
+        return opportunities
+
+    def _v2_tasks(self, title_contains=None) -> list[dict]:
+        tasks = self._v2_records("find_many_tasks", {"limit": 200})
+        if not tasks:
+            tasks = [
+                {
+                    "id": t.id,
+                    "title": t.subject,
+                    "subject": t.subject,
+                    "status": t.status,
+                }
+                for t in self.db.tasks.values()
+            ]
+        if title_contains:
+            needle = str(title_contains).strip().lower()
+            tasks = [
+                t for t in tasks
+                if needle in (t.get("title") or t.get("subject") or "").strip().lower()
+            ]
+        return tasks
+
+    def verify_person_named_company(
+        self, first_name: str, last_name: str, company_name: str
+    ) -> bool:
+        people = self._v2_people(first_name, last_name)
+        if len(people) != 1:
+            return False
+        company_id = people[0].get("companyId")
+        if isinstance(company_id, dict):
+            company_id = company_id.get("id")
+        if not company_id:
+            company = people[0].get("company") or {}
+            if isinstance(company, dict):
+                company_id = company.get("id")
+        if not company_id:
+            return False
+        companies = self._v2_companies(company_name)
+        return any(c.get("id") == company_id for c in companies)
+
+    def verify_opportunity_named(
+        self, first_name: str, last_name: str, name_contains: str
+    ) -> bool:
+        people = self._v2_people(first_name, last_name)
+        if len(people) != 1:
+            return False
+        opportunities = self._find_opportunities_in_twenty(people[0]["id"])
+        needle = (name_contains or "").strip().lower()
+        return any(
+            needle in (o.get("name") or "").strip().lower()
+            for o in opportunities
+        )
+
+    def verify_task_named(self, title_contains: str) -> bool:
+        return len(self._v2_tasks(title_contains)) >= 1
+
+    def verify_people_total(self, count: int) -> bool:
+        return len(self._v2_people()) == count
+
+    def verify_opportunities_total(self, count: int) -> bool:
+        return len(self._v2_opportunities()) == count
+
+    def verify_tasks_total(self, count: int) -> bool:
+        return len(self._v2_tasks()) == count
+
+    def verify_person_count(self, first_name: str, last_name: str, count: int) -> bool:
+        return len(self._v2_people(first_name, last_name)) == count
+
+    def verify_opportunity_count(
+        self, first_name: str, last_name: str, count: int
+    ) -> bool:
+        people = self._v2_people(first_name, last_name)
+        if len(people) != 1:
+            return False
+        return len(self._find_opportunities_in_twenty(people[0]["id"])) == count
+
+    def verify_clean_state(self) -> bool:
+        return (
+            len(self._v2_people()) == 0
+            and len(self._v2_companies()) == 0
+            and len(self._v2_opportunities()) == 0
+            and len(self._v2_tasks()) == 0
+        )
 
     def _get_person(self, person_id: str) -> Person:
         """Get person from database."""
@@ -555,8 +873,12 @@ class CRMMCPTools(ToolKitBase):
             if mcp_result.get("success") and "result" in mcp_result:
                 person_id = mcp_result["result"].get("id")
             else:
-                # Fallback to local ID if MCP fails
-                person_id = self._get_new_person_id()
+                person_id = self._find_existing_person_id(first_name, last_name)
+                if not person_id:
+                    raise RuntimeError(
+                        "MCP create_one_person failed: "
+                        f"{mcp_result.get('message') or mcp_result}"
+                    )
         
         # Create local record with MCP data
         person = Person(
@@ -657,7 +979,12 @@ class CRMMCPTools(ToolKitBase):
             if mcp_result.get("success") and "result" in mcp_result:
                 company_id = mcp_result["result"].get("id")
             else:
-                company_id = self._get_new_company_id()
+                company_id = self._find_existing_company_id(name)
+                if not company_id:
+                    raise RuntimeError(
+                        "MCP create_one_company failed: "
+                        f"{mcp_result.get('message') or mcp_result}"
+                    )
         
         company = Company(
             id=company_id,
@@ -717,7 +1044,12 @@ class CRMMCPTools(ToolKitBase):
             if mcp_result.get("success") and "result" in mcp_result:
                 opportunity_id = mcp_result["result"].get("id")
             else:
-                opportunity_id = self._get_new_opportunity_id()
+                opportunity_id = self._find_existing_opportunity_id(name, person_id)
+                if not opportunity_id:
+                    raise RuntimeError(
+                        "MCP create_one_opportunity failed: "
+                        f"{mcp_result.get('message') or mcp_result}"
+                    )
         
         opportunity = Opportunity(
             id=opportunity_id,
@@ -754,9 +1086,8 @@ class CRMMCPTools(ToolKitBase):
                 "id": opportunity_id,
                 "stage": self._map_stage(stage)
             })
-        except Exception:
-            # MCP update failed, but local update succeeded
-            pass
+        except Exception as exc:
+            raise RuntimeError(f"MCP update failed: {exc}") from exc
         
         return opportunity
     
@@ -796,7 +1127,12 @@ class CRMMCPTools(ToolKitBase):
             if mcp_result.get("success") and "result" in mcp_result:
                 task_id = mcp_result["result"].get("id")
             else:
-                task_id = self._get_new_task_id()
+                task_id = self._find_existing_task_id(subject)
+                if not task_id:
+                    raise RuntimeError(
+                        "MCP create_one_task failed: "
+                        f"{mcp_result.get('message') or mcp_result}"
+                    )
         
         task = Task(
             id=task_id,
@@ -831,9 +1167,8 @@ class CRMMCPTools(ToolKitBase):
                 "id": task_id,
                 "status": self._map_task_status(status)
             })
-        except Exception:
-            # MCP update failed, but local update succeeded
-            pass
+        except Exception as exc:
+            raise RuntimeError(f"MCP update failed: {exc}") from exc
         
         return task
     

@@ -421,6 +421,7 @@ def build_text_orchestrator(
         max_steps=config.effective_max_steps,
         max_errors=config.max_errors,
         seed=seed,
+        user_seed=(config.llm_args_user or {}).get("seed"),
         solo_mode=solo_mode,
         simulation_id=simulation_id,
         validate_communication=config.enforce_communication_protocol,

@@ -97,6 +97,7 @@ class BaseOrchestrator(ABC, Generic[BaseAgentT, BaseUserT, TrajectoryItemT]):
         max_steps: int = 100,
         max_errors: int = 10,
         seed: Optional[int] = None,
+        user_seed: Optional[int] = None,
         simulation_id: Optional[str] = None,
         timeout: Optional[float] = None,
     ):
@@ -121,6 +122,7 @@ class BaseOrchestrator(ABC, Generic[BaseAgentT, BaseUserT, TrajectoryItemT]):
         self.environment = environment
         self.task = task
         self.seed = seed
+        self.user_seed = user_seed
         self.simulation_id = simulation_id or str(uuid.uuid4())
 
         # State tracking
@@ -401,6 +403,7 @@ class Orchestrator(BaseOrchestrator[AgentT, UserT, Message]):
         max_steps: int = 100,
         max_errors: int = 10,
         seed: Optional[int] = None,
+        user_seed: Optional[int] = None,
         solo_mode: bool = False,
         simulation_id: Optional[str] = None,
         validate_communication: bool = False,
@@ -422,6 +425,8 @@ class Orchestrator(BaseOrchestrator[AgentT, UserT, Message]):
             max_steps: Maximum number of simulation steps before termination. Defaults to 100.
             max_errors: Maximum number of tool execution errors before termination. Defaults to 10.
             seed: Optional random seed for reproducibility of agent and user behavior. Defaults to None.
+            user_seed: Optional random seed for the user simulator. Defaults to None, in which case
+                      the agent seed is used.
             solo_mode: If True, agent operates without user interaction (only tool calls allowed).
                       Requires agent to be LLMSoloAgent or GymAgent, and user to be DummyUser.
                       Defaults to False.
@@ -439,6 +444,7 @@ class Orchestrator(BaseOrchestrator[AgentT, UserT, Message]):
             max_steps=max_steps,
             max_errors=max_errors,
             seed=seed,
+            user_seed=user_seed,
             simulation_id=simulation_id,
             timeout=timeout,
         )
@@ -525,6 +531,9 @@ class Orchestrator(BaseOrchestrator[AgentT, UserT, Message]):
         # Set seeds for the agent, user
         if self.seed is not None:
             self.agent.set_seed(self.seed)
+        if self.user_seed is not None:
+            self.user.set_seed(self.user_seed)
+        elif self.seed is not None:
             self.user.set_seed(self.seed)
 
         # Initialize the agent and user states
