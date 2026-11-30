@@ -87,6 +87,14 @@ MODEL_LABELS = {
     "phi4mini_instruct_q4km": "Phi-4-mini 3.8B",
 }
 
+MODEL_ORDER = [
+    "qwen9b_q4",
+    "gptoss20b_q4",
+    "deepseek_chat",
+    "qwen4b_q4",
+    "phi4mini_instruct_q4km",
+]
+
 TASK_LABELS = {str(i): f"T{i + 1}" for i in range(10)}
 
 
@@ -297,7 +305,10 @@ def main() -> None:
         "|---|---:|" + "---:|" * len(codes) + "---:|",
     ]
     totals = Counter()
-    for model_dir in sorted(failures):
+    def model_order(directory: str) -> int:
+        return MODEL_ORDER.index(directory) if directory in MODEL_ORDER else len(MODEL_ORDER)
+
+    for model_dir in sorted(failures, key=model_order):
         total = failures[model_dir]
         totals.update(counts[model_dir])
         cells = [
